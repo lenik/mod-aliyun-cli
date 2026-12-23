@@ -1,0 +1,819 @@
+Description: Use shared libzstd and solid block-compressed ALIMETA2 metadata pack
+ Replace pure-Go zstd decompression in bundledmeta with Debian's shared
+ libzstd (libzstd1) via CGo when CGO_ENABLED=1 (keeping a !cgo fallback),
+ and add the ALIMETA2 block-grouped zstd format (1 MiB solid blocks with
+ compressed path table) in packmeta and bundledmeta while preserving full
+ backward compatibility with upstream ALIMETA1 packs.
+ .
+ This reduces canonical.pack from ~72.5 MiB to ~26.9 MiB and links against
+ system libzstd.so.1.
+Author: Lenik (谢继雷) <aliyun-cli@bodz.net>
+Forwarded: not-needed
+--- a/bundledmeta/cmd/packmeta/main.go
++++ b/bundledmeta/cmd/packmeta/main.go
+@@ -9,17 +9,22 @@
+ 	"os"
+ 	"path"
+ 	"path/filepath"
++	"runtime"
+ 	"sort"
++	"sync"
+ 
+ 	"github.com/klauspost/compress/zstd"
+ )
+ 
+ const (
+-	packMagic     = "ALIMETA1"
+-	headerSize    = 24
+-	entrySize     = 24
+-	dictionaryID  = 1
+-	dictionaryMax = 64 << 10
++	packMagic       = "ALIMETA1"
++	packMagicV2     = "ALIMETA2"
++	headerSize      = 24
++	entrySize       = 24
++	v2BlockMetaSize = 16
++	v2EntrySize     = 20
++	dictionaryID    = 1
++	dictionaryMax   = 64 << 10
+ )
+ 
+ type sourceFile struct {
+@@ -35,10 +40,27 @@
+ 	rawSize        uint32
+ }
+ 
++type v2FileEntry struct {
++	pathOffset    uint32
++	pathLength    uint32
++	blockIndex    uint32
++	inBlockOffset uint32
++	rawSize       uint32
++}
++
++type v2BlockEntry struct {
++	blobOffset uint64
++	compSize   uint32
++	rawSize    uint32
++}
++
+ func main() {
+ 	canonicalDir := flag.String("canonical", "", "canonical metadata directory")
+ 	productsFile := flag.String("products", "", "products metadata file")
+ 	outDir := flag.String("out", "packed", "output directory")
++	format := flag.String("format", "v2", "pack format: v2 (solid zstd blocks) or v1 (legacy per-file)")
++	blockSize := flag.Int("block-size", 1<<20, "target uncompressed block size in bytes for v2")
++	level := flag.Int("level", 19, "zstd compression level for v2")
+ 	flag.Parse()
+ 	if *canonicalDir == "" || *productsFile == "" {
+ 		fatal(fmt.Errorf("-canonical and -products are required"))
+@@ -55,6 +77,154 @@
+ 	files = append(files, sourceFile{name: "metadatas/products.json", raw: products})
+ 	sort.Slice(files, func(i, j int) bool { return files[i].name < files[j].name })
+ 
++	if *format == "v1" {
++		writeV1(files, *outDir)
++		return
++	}
++	writeV2(files, *outDir, *blockSize, *level)
++}
++
++func writeV2(files []sourceFile, outDir string, maxBlockSize int, level int) {
++	if maxBlockSize < 4096 {
++		maxBlockSize = 4096
++	}
++
++	var paths bytes.Buffer
++	entries := make([]v2FileEntry, 0, len(files))
++	var rawBlocks [][]byte
++	var current bytes.Buffer
++
++	for _, file := range files {
++		if current.Len() > 0 && current.Len()+len(file.raw) > maxBlockSize {
++			rawBlocks = append(rawBlocks, append([]byte(nil), current.Bytes()...))
++			current.Reset()
++		}
++		blockIdx := uint32(len(rawBlocks))
++		inBlockOff := uint32(current.Len())
++		_, _ = current.Write(file.raw)
++		entries = append(entries, v2FileEntry{
++			pathOffset:    uint32(paths.Len()),
++			pathLength:    uint32(len(file.name)),
++			blockIndex:    blockIdx,
++			inBlockOffset: inBlockOff,
++			rawSize:       uint32(len(file.raw)),
++		})
++		_, _ = paths.WriteString(file.name)
++	}
++	if current.Len() > 0 {
++		rawBlocks = append(rawBlocks, append([]byte(nil), current.Bytes()...))
++	}
++
++	compBlocks := make([][]byte, len(rawBlocks))
++	workers := runtime.GOMAXPROCS(0)
++	if workers < 1 {
++		workers = 1
++	}
++	if workers > len(rawBlocks) && len(rawBlocks) > 0 {
++		workers = len(rawBlocks)
++	}
++
++	jobs := make(chan int, len(rawBlocks))
++	for i := range rawBlocks {
++		jobs <- i
++	}
++	close(jobs)
++
++	var wg sync.WaitGroup
++	var errMu sync.Mutex
++	var firstErr error
++	for w := 0; w < workers; w++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			comp, err := newBlockCompressor(level)
++			if err != nil {
++				errMu.Lock()
++				if firstErr == nil {
++					firstErr = err
++				}
++				errMu.Unlock()
++				return
++			}
++			defer comp.Close()
++			for idx := range jobs {
++				out, err := comp.Compress(rawBlocks[idx])
++				if err != nil {
++					errMu.Lock()
++					if firstErr == nil {
++						firstErr = err
++					}
++					errMu.Unlock()
++					return
++				}
++				compBlocks[idx] = out
++			}
++		}()
++	}
++	wg.Wait()
++	if firstErr != nil {
++		fatal(firstErr)
++	}
++
++	pathComp, err := newBlockCompressor(level)
++	if err != nil {
++		fatal(err)
++	}
++	defer pathComp.Close()
++	pathsCompressed, err := pathComp.Compress(paths.Bytes())
++	if err != nil {
++		fatal(err)
++	}
++
++	blockMetas := make([]v2BlockEntry, len(rawBlocks))
++	var blobSize uint64
++	for i := range rawBlocks {
++		blockMetas[i] = v2BlockEntry{
++			blobOffset: blobSize,
++			compSize:   uint32(len(compBlocks[i])),
++			rawSize:    uint32(len(rawBlocks[i])),
++		}
++		blobSize += uint64(len(compBlocks[i]))
++	}
++
++	totalSize := headerSize + len(blockMetas)*v2BlockMetaSize + len(entries)*v2EntrySize + len(pathsCompressed) + int(blobSize)
++	var pack bytes.Buffer
++	pack.Grow(totalSize)
++	_, _ = pack.WriteString(packMagicV2)
++	writeUint32(&pack, uint32(len(blockMetas)))
++	writeUint32(&pack, uint32(len(entries)))
++	writeUint32(&pack, uint32(paths.Len()))
++	writeUint32(&pack, uint32(len(pathsCompressed)))
++
++	for _, blk := range blockMetas {
++		writeUint64(&pack, blk.blobOffset)
++		writeUint32(&pack, blk.compSize)
++		writeUint32(&pack, blk.rawSize)
++	}
++	for _, entry := range entries {
++		writeUint32(&pack, entry.pathOffset)
++		writeUint32(&pack, entry.pathLength)
++		writeUint32(&pack, entry.blockIndex)
++		writeUint32(&pack, entry.inBlockOffset)
++		writeUint32(&pack, entry.rawSize)
++	}
++	_, _ = pack.Write(pathsCompressed)
++	for _, cb := range compBlocks {
++		_, _ = pack.Write(cb)
++	}
++
++	if err := os.MkdirAll(outDir, 0o755); err != nil {
++		fatal(err)
++	}
++	packOutput := filepath.Join(outDir, "canonical.pack")
++	if err := os.WriteFile(packOutput, pack.Bytes(), 0o644); err != nil {
++		fatal(err)
++	}
++	fmt.Printf("packed %d files into %s (%d blocks, %s paths -> %s, %s blob, %s total)\n",
++		len(files), packOutput, len(blockMetas), human(paths.Len()), human(len(pathsCompressed)), human(int(blobSize)), human(pack.Len()))
++}
++
++func writeV1(files []sourceFile, outDir string) {
+ 	dictionary := buildDictionary(files)
+ 	encoder, err := zstd.NewWriter(nil,
+ 		zstd.WithEncoderLevel(zstd.SpeedDefault),
+@@ -100,10 +270,10 @@
+ 	_, _ = pack.Write(paths.Bytes())
+ 	_, _ = pack.Write(blob.Bytes())
+ 
+-	if err := os.MkdirAll(*outDir, 0o755); err != nil {
++	if err := os.MkdirAll(outDir, 0o755); err != nil {
+ 		fatal(err)
+ 	}
+-	packOutput := filepath.Join(*outDir, "canonical.pack")
++	packOutput := filepath.Join(outDir, "canonical.pack")
+ 	if err := os.WriteFile(packOutput, pack.Bytes(), 0o644); err != nil {
+ 		fatal(err)
+ 	}
+--- /dev/null
++++ b/bundledmeta/cmd/packmeta/zstd_cgo.go
+@@ -0,0 +1,59 @@
++//go:build cgo
++
++package main
++
++/*
++#cgo pkg-config: libzstd
++#include <zstd.h>
++*/
++import "C"
++
++import (
++	"errors"
++	"fmt"
++	"unsafe"
++)
++
++type blockCompressor struct {
++	cctx  *C.ZSTD_CCtx
++	level C.int
++}
++
++func newBlockCompressor(level int) (*blockCompressor, error) {
++	cctx := C.ZSTD_createCCtx()
++	if cctx == nil {
++		return nil, errors.New("libzstd: ZSTD_createCCtx failed")
++	}
++	return &blockCompressor{cctx: cctx, level: C.int(level)}, nil
++}
++
++func (c *blockCompressor) Close() {
++	if c.cctx != nil {
++		C.ZSTD_freeCCtx(c.cctx)
++		c.cctx = nil
++	}
++}
++
++func (c *blockCompressor) Compress(src []byte) ([]byte, error) {
++	bound := C.ZSTD_compressBound(C.size_t(len(src)))
++	if C.ZSTD_isError(bound) != 0 {
++		return nil, fmt.Errorf("libzstd: %s", C.GoString(C.ZSTD_getErrorName(bound)))
++	}
++	dst := make([]byte, int(bound))
++	var srcPtr unsafe.Pointer
++	if len(src) > 0 {
++		srcPtr = unsafe.Pointer(&src[0])
++	}
++	n := C.ZSTD_compressCCtx(
++		c.cctx,
++		unsafe.Pointer(&dst[0]),
++		bound,
++		srcPtr,
++		C.size_t(len(src)),
++		c.level,
++	)
++	if C.ZSTD_isError(n) != 0 {
++		return nil, fmt.Errorf("libzstd: %s", C.GoString(C.ZSTD_getErrorName(n)))
++	}
++	return dst[:int(n)], nil
++}
+--- /dev/null
++++ b/bundledmeta/cmd/packmeta/zstd_pure.go
+@@ -0,0 +1,37 @@
++//go:build !cgo
++
++package main
++
++import "github.com/klauspost/compress/zstd"
++
++type blockCompressor struct {
++	enc *zstd.Encoder
++}
++
++func newBlockCompressor(level int) (*blockCompressor, error) {
++	encLevel := zstd.SpeedBestCompression
++	if level <= 3 {
++		encLevel = zstd.SpeedDefault
++	} else if level <= 9 {
++		encLevel = zstd.SpeedBetterCompression
++	}
++	enc, err := zstd.NewWriter(nil,
++		zstd.WithEncoderLevel(encLevel),
++		zstd.WithEncoderConcurrency(1),
++	)
++	if err != nil {
++		return nil, err
++	}
++	return &blockCompressor{enc: enc}, nil
++}
++
++func (c *blockCompressor) Close() {
++	if c.enc != nil {
++		_ = c.enc.Close()
++		c.enc = nil
++	}
++}
++
++func (c *blockCompressor) Compress(src []byte) ([]byte, error) {
++	return c.enc.EncodeAll(src, nil), nil
++}
+--- a/bundledmeta/meta.go
++++ b/bundledmeta/meta.go
+@@ -12,20 +12,22 @@
+ 	"strings"
+ 	"sync"
+ 	"time"
+-
+-	"github.com/klauspost/compress/zstd"
+ )
+ 
+ // Metadatas exposes the generated metadata bundle through the filesystem API
+ // expected by canonicalmeta and the OpenAPI runtime. Development builds read
+-// the source metadata directory, while release builds embed a generated pack.
++// the source metadata directory, while release builds read a generated pack.
+ var Metadatas fs.FS = newMetadataFS()
+ 
+ const (
+-	packMagic      = "ALIMETA1"
+-	packHeaderSize = 24
+-	packEntrySize  = 24
+-	dictionaryID   = 1
++	packMagic        = "ALIMETA1"
++	packMagicV2      = "ALIMETA2"
++	packHeaderSize   = 24
++	packEntrySize    = 24
++	packV2BlockSize  = 16
++	packV2EntrySize  = 20
++	dictionaryID     = 1
++	blockCacheSlots  = 4
+ )
+ 
+ type packedMetadataFS struct {
+@@ -36,19 +38,38 @@
+ 	layoutErr  error
+ 
+ 	decoderOnce sync.Once
+-	decoder     *zstd.Decoder
++	decoder     *zstdDecoder
+ 	decoderErr  error
++
++	cacheMu    sync.Mutex
++	blockCache []cachedBlock
++}
++
++type cachedBlock struct {
++	index uint32
++	data  []byte
+ }
+ 
+ type packedLayout struct {
+-	dictionary []byte
+-	entries    []byte
+-	paths      []byte
+-	blob       []byte
+-	count      int
++	formatVersion int
++	dictionary    []byte
++	blocks        []byte
++	blockCount    int
++	entries       []byte
++	paths         []byte
++	blob          []byte
++	count         int
+ }
+ 
+ type packedFile struct {
++	offset        uint64
++	size          uint32
++	raw           uint32
++	blockIndex    uint32
++	inBlockOffset uint32
++}
++
++type packedBlock struct {
+ 	offset uint64
+ 	size   uint32
+ 	raw    uint32
+@@ -90,6 +111,9 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if layout.formatVersion == 2 {
++		return p.readFileV2(layout, name, entry)
++	}
+ 	end := entry.offset + uint64(entry.size)
+ 	if end < entry.offset || end > uint64(len(layout.blob)) {
+ 		return nil, fmt.Errorf("packed canonical entry %s has invalid range", name)
+@@ -99,7 +123,7 @@
+ 		return nil, fmt.Errorf("initialize canonical decoder failed: %w", err)
+ 	}
+ 	compressed := layout.blob[int(entry.offset):int(end)]
+-	data, err := decoder.DecodeAll(compressed, make([]byte, 0, int(entry.raw)))
++	data, err := decoder.Decode(compressed, int(entry.raw))
+ 	if err != nil {
+ 		return nil, fmt.Errorf("decompress packed canonical %s failed: %w", name, err)
+ 	}
+@@ -109,6 +133,63 @@
+ 	return data, nil
+ }
+ 
++func (p *packedMetadataFS) readFileV2(layout *packedLayout, name string, entry packedFile) ([]byte, error) {
++	blockData, err := p.loadBlockV2(layout, entry.blockIndex)
++	if err != nil {
++		return nil, fmt.Errorf("decompress packed canonical block %d for %s failed: %w", entry.blockIndex, name, err)
++	}
++	start := uint64(entry.inBlockOffset)
++	end := start + uint64(entry.raw)
++	if end < start || end > uint64(len(blockData)) {
++		return nil, fmt.Errorf("packed canonical entry %s has invalid block range", name)
++	}
++	out := make([]byte, int(entry.raw))
++	copy(out, blockData[int(start):int(end)])
++	return out, nil
++}
++
++func (p *packedMetadataFS) loadBlockV2(layout *packedLayout, blockIndex uint32) ([]byte, error) {
++	p.cacheMu.Lock()
++	for i := range p.blockCache {
++		if p.blockCache[i].index == blockIndex {
++			hit := p.blockCache[i]
++			if i > 0 {
++				copy(p.blockCache[1:i+1], p.blockCache[0:i])
++				p.blockCache[0] = hit
++			}
++			p.cacheMu.Unlock()
++			return hit.data, nil
++		}
++	}
++	p.cacheMu.Unlock()
++
++	blk, ok := p.blockV2(layout, int(blockIndex))
++	if !ok {
++		return nil, fmt.Errorf("invalid block index %d", blockIndex)
++	}
++	end := blk.offset + uint64(blk.size)
++	if end < blk.offset || end > uint64(len(layout.blob)) {
++		return nil, fmt.Errorf("block %d has invalid range", blockIndex)
++	}
++	decoder, err := p.loadDecoder()
++	if err != nil {
++		return nil, err
++	}
++	data, err := decoder.Decode(layout.blob[int(blk.offset):int(end)], int(blk.raw))
++	if err != nil {
++		return nil, err
++	}
++
++	p.cacheMu.Lock()
++	if len(p.blockCache) >= blockCacheSlots {
++		p.blockCache = p.blockCache[:blockCacheSlots-1]
++	}
++	p.blockCache = append([]cachedBlock{{index: blockIndex, data: data}}, p.blockCache...)
++	p.cacheMu.Unlock()
++
++	return data, nil
++}
++
+ func (p *packedMetadataFS) ReadDir(name string) ([]fs.DirEntry, error) {
+ 	name = cleanName(name)
+ 	if name == "." {
+@@ -204,27 +285,67 @@
+ 
+ func (p *packedMetadataFS) loadLayout() (*packedLayout, error) {
+ 	p.layoutOnce.Do(func() {
+-		if len(p.packData) < packHeaderSize || string(p.packData[:8]) != packMagic {
++		if len(p.packData) < packHeaderSize {
+ 			p.layoutErr = errors.New("canonical pack has an invalid header")
+ 			return
+ 		}
+-		dictionarySize := uint64(binary.LittleEndian.Uint32(p.packData[8:12]))
+-		count := uint64(binary.LittleEndian.Uint32(p.packData[12:16]))
+-		pathsSize := uint64(binary.LittleEndian.Uint32(p.packData[16:20]))
+-		entriesStart := uint64(packHeaderSize) + dictionarySize
+-		pathsStart := entriesStart + count*packEntrySize
+-		blobStart := pathsStart + pathsSize
+-		if entriesStart < dictionarySize || pathsStart < entriesStart || blobStart < pathsStart || blobStart > uint64(len(p.packData)) {
+-			p.layoutErr = errors.New("canonical pack has invalid section offsets")
++		magic := string(p.packData[:8])
++		switch magic {
++		case packMagic:
++			dictionarySize := uint64(binary.LittleEndian.Uint32(p.packData[8:12]))
++			count := uint64(binary.LittleEndian.Uint32(p.packData[12:16]))
++			pathsSize := uint64(binary.LittleEndian.Uint32(p.packData[16:20]))
++			entriesStart := uint64(packHeaderSize) + dictionarySize
++			pathsStart := entriesStart + count*packEntrySize
++			blobStart := pathsStart + pathsSize
++			if entriesStart < dictionarySize || pathsStart < entriesStart || blobStart < pathsStart || blobStart > uint64(len(p.packData)) {
++				p.layoutErr = errors.New("canonical pack has invalid section offsets")
++				return
++			}
++			p.layout = packedLayout{
++				formatVersion: 1,
++				dictionary:    p.packData[packHeaderSize:entriesStart],
++				entries:       p.packData[entriesStart:pathsStart],
++				paths:         p.packData[pathsStart:blobStart],
++				blob:          p.packData[blobStart:],
++				count:         int(count),
++			}
++		case packMagicV2:
++			blockCount := uint64(binary.LittleEndian.Uint32(p.packData[8:12]))
++			fileCount := uint64(binary.LittleEndian.Uint32(p.packData[12:16]))
++			pathsRawSize := uint64(binary.LittleEndian.Uint32(p.packData[16:20]))
++			pathsCompSize := uint64(binary.LittleEndian.Uint32(p.packData[20:24]))
++			blocksStart := uint64(packHeaderSize)
++			entriesStart := blocksStart + blockCount*packV2BlockSize
++			pathsStart := entriesStart + fileCount*packV2EntrySize
++			blobStart := pathsStart + pathsCompSize
++			if entriesStart < blocksStart || pathsStart < entriesStart || blobStart < pathsStart || blobStart > uint64(len(p.packData)) {
++				p.layoutErr = errors.New("canonical pack v2 has invalid section offsets")
++				return
++			}
++			dec, err := newZstdDecoder(nil)
++			if err != nil {
++				p.layoutErr = fmt.Errorf("initialize canonical v2 paths decoder failed: %w", err)
++				return
++			}
++			paths, err := dec.Decode(p.packData[pathsStart:blobStart], int(pathsRawSize))
++			if err != nil {
++				p.layoutErr = fmt.Errorf("decompress canonical v2 paths failed: %w", err)
++				return
++			}
++			p.layout = packedLayout{
++				formatVersion: 2,
++				blocks:        p.packData[blocksStart:entriesStart],
++				blockCount:    int(blockCount),
++				entries:       p.packData[entriesStart:pathsStart],
++				paths:         paths,
++				blob:          p.packData[blobStart:],
++				count:         int(fileCount),
++			}
++		default:
++			p.layoutErr = errors.New("canonical pack has an invalid header")
+ 			return
+ 		}
+-		p.layout = packedLayout{
+-			dictionary: p.packData[packHeaderSize:entriesStart],
+-			entries:    p.packData[entriesStart:pathsStart],
+-			paths:      p.packData[pathsStart:blobStart],
+-			blob:       p.packData[blobStart:],
+-			count:      int(count),
+-		}
+ 	})
+ 	if p.layoutErr != nil {
+ 		return nil, p.layoutErr
+@@ -232,16 +353,13 @@
+ 	return &p.layout, nil
+ }
+ 
+-func (p *packedMetadataFS) loadDecoder() (*zstd.Decoder, error) {
++func (p *packedMetadataFS) loadDecoder() (*zstdDecoder, error) {
+ 	layout, err := p.loadLayout()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	p.decoderOnce.Do(func() {
+-		p.decoder, p.decoderErr = zstd.NewReader(nil,
+-			zstd.WithDecoderConcurrency(1),
+-			zstd.WithDecoderDictRaw(dictionaryID, layout.dictionary),
+-		)
++		p.decoder, p.decoderErr = newZstdDecoder(layout.dictionary)
+ 	})
+ 	return p.decoder, p.decoderErr
+ }
+@@ -253,12 +371,20 @@
+ 	})
+ }
+ 
++func (p *packedMetadataFS) entryStride(layout *packedLayout) int {
++	if layout.formatVersion == 2 {
++		return packV2EntrySize
++	}
++	return packEntrySize
++}
++
+ func (p *packedMetadataFS) entryName(layout *packedLayout, index int) (string, bool) {
+-	start := index * packEntrySize
+-	if index < 0 || start < 0 || start+packEntrySize > len(layout.entries) {
++	stride := p.entryStride(layout)
++	start := index * stride
++	if index < 0 || start < 0 || start+stride > len(layout.entries) {
+ 		return "", false
+ 	}
+-	entry := layout.entries[start : start+packEntrySize]
++	entry := layout.entries[start : start+stride]
+ 	pathOffset := uint64(binary.LittleEndian.Uint32(entry[0:4]))
+ 	pathLength := uint64(binary.LittleEndian.Uint32(entry[4:8]))
+ 	pathEnd := pathOffset + pathLength
+@@ -269,11 +395,19 @@
+ }
+ 
+ func (p *packedMetadataFS) entry(layout *packedLayout, index int) (packedFile, bool) {
+-	start := index * packEntrySize
+-	if index < 0 || start < 0 || start+packEntrySize > len(layout.entries) {
++	stride := p.entryStride(layout)
++	start := index * stride
++	if index < 0 || start < 0 || start+stride > len(layout.entries) {
+ 		return packedFile{}, false
+ 	}
+-	entry := layout.entries[start : start+packEntrySize]
++	entry := layout.entries[start : start+stride]
++	if layout.formatVersion == 2 {
++		return packedFile{
++			blockIndex:    binary.LittleEndian.Uint32(entry[8:12]),
++			inBlockOffset: binary.LittleEndian.Uint32(entry[12:16]),
++			raw:           binary.LittleEndian.Uint32(entry[16:20]),
++		}, true
++	}
+ 	return packedFile{
+ 		offset: binary.LittleEndian.Uint64(entry[8:16]),
+ 		size:   binary.LittleEndian.Uint32(entry[16:20]),
+@@ -281,6 +415,19 @@
+ 	}, true
+ }
+ 
++func (p *packedMetadataFS) blockV2(layout *packedLayout, index int) (packedBlock, bool) {
++	start := index * packV2BlockSize
++	if index < 0 || start < 0 || start+packV2BlockSize > len(layout.blocks) {
++		return packedBlock{}, false
++	}
++	blk := layout.blocks[start : start+packV2BlockSize]
++	return packedBlock{
++		offset: binary.LittleEndian.Uint64(blk[0:8]),
++		size:   binary.LittleEndian.Uint32(blk[8:12]),
++		raw:    binary.LittleEndian.Uint32(blk[12:16]),
++	}, true
++}
++
+ func cleanName(name string) string {
+ 	name = strings.TrimPrefix(path.Clean(strings.TrimPrefix(name, "/")), "/")
+ 	if name == "" {
+--- /dev/null
++++ b/bundledmeta/zstd_cgo.go
+@@ -0,0 +1,105 @@
++//go:build cgo
++
++package bundledmeta
++
++/*
++#cgo pkg-config: libzstd
++#include <zstd.h>
++*/
++import "C"
++
++import (
++	"errors"
++	"fmt"
++	"sync"
++	"unsafe"
++)
++
++type zstdDecoder struct {
++	mu    sync.Mutex
++	dctx  *C.ZSTD_DCtx
++	ddict *C.ZSTD_DDict
++}
++
++func newZstdDecoder(dict []byte) (*zstdDecoder, error) {
++	dctx := C.ZSTD_createDCtx()
++	if dctx == nil {
++		return nil, errors.New("libzstd: ZSTD_createDCtx failed")
++	}
++	var ddict *C.ZSTD_DDict
++	if len(dict) > 0 {
++		ddict = C.ZSTD_createDDict(unsafe.Pointer(&dict[0]), C.size_t(len(dict)))
++		if ddict == nil {
++			C.ZSTD_freeDCtx(dctx)
++			return nil, errors.New("libzstd: ZSTD_createDDict failed")
++		}
++	}
++	return &zstdDecoder{dctx: dctx, ddict: ddict}, nil
++}
++
++// stripRawDictID clears the Dictionary_ID field from a zstd frame header when
++// decoding legacy ALIMETA1 frames that tag a raw-content dictionary with a
++// non-zero dictID (which libzstd treats as dictID=0 per RFC 8878).
++func stripRawDictID(src []byte) []byte {
++	if len(src) < 6 || src[0] != 0x28 || src[1] != 0xb5 || src[2] != 0x2f || src[3] != 0xfd {
++		return src
++	}
++	didFlag := src[4] & 0x03
++	if didFlag == 0 {
++		return src
++	}
++	didLen := [4]int{0, 1, 2, 4}[didFlag]
++	didOff := 5
++	if src[4]&0x20 == 0 {
++		didOff = 6 // skip Window_Descriptor when Single_Segment_Flag == 0
++	}
++	if didOff+didLen > len(src) {
++		return src
++	}
++	buf := make([]byte, len(src)-didLen)
++	copy(buf[:didOff], src[:didOff])
++	buf[4] &^= 0x03
++	copy(buf[didOff:], src[didOff+didLen:])
++	return buf
++}
++
++func (d *zstdDecoder) Decode(src []byte, rawSize int) ([]byte, error) {
++	if rawSize == 0 {
++		return []byte{}, nil
++	}
++	if len(src) == 0 {
++		return nil, errors.New("libzstd: empty compressed input")
++	}
++	dst := make([]byte, rawSize)
++
++	d.mu.Lock()
++	var n C.size_t
++	if d.ddict != nil {
++		frame := stripRawDictID(src)
++		n = C.ZSTD_decompress_usingDDict(
++			d.dctx,
++			unsafe.Pointer(&dst[0]),
++			C.size_t(rawSize),
++			unsafe.Pointer(&frame[0]),
++			C.size_t(len(frame)),
++			d.ddict,
++		)
++	} else {
++		n = C.ZSTD_decompressDCtx(
++			d.dctx,
++			unsafe.Pointer(&dst[0]),
++			C.size_t(rawSize),
++			unsafe.Pointer(&src[0]),
++			C.size_t(len(src)),
++		)
++	}
++	d.mu.Unlock()
++
++	if C.ZSTD_isError(n) != 0 {
++		return nil, fmt.Errorf("libzstd: %s", C.GoString(C.ZSTD_getErrorName(n)))
++	}
++	if int(n) != rawSize {
++		return nil, fmt.Errorf("libzstd: decompressed size %d, want %d", int(n), rawSize)
++	}
++	return dst, nil
++}
+--- /dev/null
++++ b/bundledmeta/zstd_pure.go
+@@ -0,0 +1,39 @@
++//go:build !cgo
++
++package bundledmeta
++
++import (
++	"fmt"
++
++	"github.com/klauspost/compress/zstd"
++)
++
++type zstdDecoder struct {
++	dec *zstd.Decoder
++}
++
++func newZstdDecoder(dict []byte) (*zstdDecoder, error) {
++	opts := []zstd.DOption{zstd.WithDecoderConcurrency(1)}
++	if len(dict) > 0 {
++		opts = append(opts, zstd.WithDecoderDictRaw(dictionaryID, dict))
++	}
++	dec, err := zstd.NewReader(nil, opts...)
++	if err != nil {
++		return nil, err
++	}
++	return &zstdDecoder{dec: dec}, nil
++}
++
++func (d *zstdDecoder) Decode(src []byte, rawSize int) ([]byte, error) {
++	if rawSize == 0 {
++		return []byte{}, nil
++	}
++	out, err := d.dec.DecodeAll(src, make([]byte, 0, rawSize))
++	if err != nil {
++		return nil, err
++	}
++	if len(out) != rawSize {
++		return nil, fmt.Errorf("zstd: decompressed size %d, want %d", len(out), rawSize)
++	}
++	return out, nil
++}

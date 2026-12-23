@@ -1,0 +1,33 @@
+aliyun-cli for Debian (lenik/mod-aliyun-cli)
+============================================
+
+This package is built from a fork of https://github.com/aliyun/aliyun-cli
+(branch `lenik` at https://github.com/lenik/mod-aliyun-cli) with Debian
+3.0 (quilt) patches in `debian/patches/`:
+
+1. `0001-libzstd-and-block-pack-format.patch`:
+   Links `bundledmeta` against Debian's shared `libzstd1` (`libzstd.so.1`)
+   and adds the `ALIMETA2` solid 1 MiB block-compressed pack format (zstd
+   level 19 + compressed path table), shrinking `canonical.pack` from
+   ~72.5 MiB to ~26.9 MiB while keeping sub-millisecond random access.
+
+2. `0002-externalize-metadata-pack.patch`:
+   Removes `//go:embed` of `canonical.pack` from `/usr/bin/aliyun` and
+   lazily maps `/usr/share/aliyun-cli/canonical.pack` (from the
+   `Architecture: all` `aliyun-cli-data` package) via `mmap(2)` on first
+   metadata access. This reduces `/usr/bin/aliyun` from ~110 MiB to ~23 MiB
+   (~6.4 MiB `.deb`). Override path with `ALIYUN_CLI_META_PACK`.
+
+3. `0003-debian-dpkg-upgrade-notice.patch`:
+   Makes `aliyun upgrade` recognize dpkg management and instruct the user
+   to upgrade via `sudo apt update && sudo apt upgrade aliyun-cli`.
+
+Private APT Repository (`repodeb_aptly`)
+----------------------------------------
+
+Packages are uploaded via `dput s1` to `repodeb_aptly`
+(`http://115.230.127.131:1130/`, suites `stable` / `testing`).
+See `/etc/apt/sources.list.d/bodz.sources` and install/upgrade with:
+
+    sudo apt update
+    sudo apt install aliyun-cli

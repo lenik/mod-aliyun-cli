@@ -1,0 +1,149 @@
+Description: Load OpenAPI metadata pack externally via lazy mmap
+ Add the aliyun_cli_external_meta build tag so Debian builds do not embed
+ canonical.pack inside /usr/bin/aliyun. Instead, bundledmeta lazily maps
+ /usr/share/aliyun-cli/canonical.pack (provided by the Architecture: all
+ aliyun-cli-data package, overridable via ALIYUN_CLI_META_PACK) on first
+ metadata access.
+ .
+ This reduces /usr/bin/aliyun from ~110 MiB to ~23 MiB (~6.4 MiB in .deb)
+ and allows multi-arch systems to share a single architecture-independent
+ metadata package.
+Author: Lenik (谢继雷) <aliyun-cli@bodz.net>
+Forwarded: not-needed
+--- a/bundledmeta/meta_dev.go
++++ b/bundledmeta/meta_dev.go
+@@ -1,4 +1,4 @@
+-//go:build !aliyun_cli_packed_meta
++//go:build !aliyun_cli_packed_meta && !aliyun_cli_external_meta
+ 
+ package bundledmeta
+ 
+--- /dev/null
++++ b/bundledmeta/meta_external.go
+@@ -0,0 +1,118 @@
++//go:build aliyun_cli_external_meta
++
++package bundledmeta
++
++import (
++	"fmt"
++	"io/fs"
++	"os"
++	"path/filepath"
++	"sync"
++	"syscall"
++)
++
++// DefaultPackPath is the default path to the external canonical.pack data file
++// installed by the architecture-independent aliyun-cli-data Debian package.
++// It can be overridden at link time via -ldflags or at runtime via
++// ALIYUN_CLI_META_PACK.
++var DefaultPackPath = "/usr/share/aliyun-cli/canonical.pack"
++
++type externalMetadataFS struct {
++	once   sync.Once
++	packed *packedMetadataFS
++	err    error
++}
++
++func newMetadataFS() fs.FS {
++	return &externalMetadataFS{}
++}
++
++func (e *externalMetadataFS) load() (*packedMetadataFS, error) {
++	e.once.Do(func() {
++		packPath := resolvePackPath()
++		data, err := mmapOrReadFile(packPath)
++		if err != nil {
++			e.err = fmt.Errorf("load external metadata pack %s: %w (is aliyun-cli-data installed?)", packPath, err)
++			return
++		}
++		e.packed = newPackedMetadataFS(data)
++	})
++	if e.err != nil {
++		return nil, e.err
++	}
++	return e.packed, nil
++}
++
++func resolvePackPath() string {
++	if p := os.Getenv("ALIYUN_CLI_META_PACK"); p != "" {
++		return p
++	}
++	if _, err := os.Stat(DefaultPackPath); err == nil {
++		return DefaultPackPath
++	}
++	// Fallback relative to executable (e.g. ../share/aliyun-cli/canonical.pack)
++	if exe, err := os.Executable(); err == nil {
++		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
++			exe = resolved
++		}
++		candidate := filepath.Join(filepath.Dir(exe), "..", "share", "aliyun-cli", "canonical.pack")
++		if _, err := os.Stat(candidate); err == nil {
++			return candidate
++		}
++	}
++	return DefaultPackPath
++}
++
++func mmapOrReadFile(path string) ([]byte, error) {
++	f, err := os.Open(path)
++	if err != nil {
++		return nil, err
++	}
++	defer f.Close()
++
++	info, err := f.Stat()
++	if err != nil {
++		return nil, err
++	}
++	size := info.Size()
++	if size <= 0 {
++		return nil, fmt.Errorf("metadata pack %s is empty", path)
++	}
++	data, err := syscall.Mmap(int(f.Fd()), 0, int(size), syscall.PROT_READ, syscall.MAP_SHARED)
++	if err == nil {
++		return data, nil
++	}
++	return os.ReadFile(path)
++}
++
++func (e *externalMetadataFS) Open(name string) (fs.File, error) {
++	p, err := e.load()
++	if err != nil {
++		return nil, err
++	}
++	return p.Open(name)
++}
++
++func (e *externalMetadataFS) ReadFile(name string) ([]byte, error) {
++	p, err := e.load()
++	if err != nil {
++		return nil, err
++	}
++	return p.ReadFile(name)
++}
++
++func (e *externalMetadataFS) ReadDir(name string) ([]fs.DirEntry, error) {
++	p, err := e.load()
++	if err != nil {
++		return nil, err
++	}
++	return p.ReadDir(name)
++}
++
++func (e *externalMetadataFS) Stat(name string) (fs.FileInfo, error) {
++	p, err := e.load()
++	if err != nil {
++		return nil, err
++	}
++	return p.Stat(name)
++}
+--- a/bundledmeta/meta_dev_test.go
++++ b/bundledmeta/meta_dev_test.go
+@@ -1,4 +1,4 @@
+-//go:build !aliyun_cli_packed_meta
++//go:build !aliyun_cli_packed_meta && !aliyun_cli_external_meta
+ 
+ package bundledmeta
+ 

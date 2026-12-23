@@ -1,0 +1,19 @@
+aliyun-cli (3.7.3+ds-1) testing; urgency=medium
+
+  * Fork upstream aliyun/aliyun-cli as lenik/mod-aliyun-cli (branch lenik)
+    using Debian source format 3.0 (quilt).
+  * Add quilt patch 0001-libzstd-and-block-pack-format.patch to link against
+    Debian's shared libzstd1 and introduce the solid block-compressed
+    ALIMETA2 metadata pack (shrinking canonical.pack from 72.5 MiB to 26.9 MiB).
+  * Add quilt patch 0002-externalize-metadata-pack.patch to lazily mmap
+    /usr/share/aliyun-cli/canonical.pack from the Architecture: all
+    aliyun-cli-data package (shrinking /usr/bin/aliyun from 110 MiB to 23 MiB,
+    ~6.4 MiB .deb).
+  * Add quilt patch 0003-debian-dpkg-upgrade-notice.patch so "aliyun upgrade"
+    respects APT/dpkg management instead of overwriting /usr/bin/aliyun.
+  * Build with CGO_ENABLED=1 (-trimpath -ldflags="-s -w") to reuse system
+    shared libraries (libc6, libresolv, libzstd1) and system CA certificates.
+  * Add scripts/upgrade.sh for automated monthly upgrades via
+    /home/redist/scripts/upgrade-all.py.
+
+ -- Lenik (谢继雷) <lenik@bodz.net>  Wed, 23 Dec 2026 19:35:00 +0800

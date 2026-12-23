@@ -1,0 +1,67 @@
+#!/usr/bin/make -f
+
+export DH_VERBOSE = 1
+export CGO_ENABLED = 1
+export GOTOOLCHAIN ?= auto
+export GOMODCACHE ?= $(shell go env GOMODCACHE)
+export GOCACHE ?= $(CURDIR)/debian/build/go-cache
+
+DEB_VERSION := $(shell dpkg-parsechangelog -SVersion)
+UPSTREAM_VERSION := $(shell printf '%s' '$(DEB_VERSION)' | sed 's/+ds.*//; s/-.*//')
+BUILD_YEAR := $(shell date -u +%Y)
+MODULE := github.com/aliyun/aliyun-cli/v3
+
+LDFLAGS := -s -w -buildid= \
+	-X '$(MODULE)/cli.Version=$(UPSTREAM_VERSION)' \
+	-X '$(MODULE)/bundledmeta.DefaultPackPath=/usr/share/aliyun-cli/canonical.pack'
+
+%:
+	dh $@
+
+override_dh_auto_clean:
+	rm -rf debian/build bundledmeta/.generated
+
+override_dh_auto_build:
+	mkdir -p debian/build
+	go run ./bundledmeta/cmd/packmeta \
+		-canonical ./aliyun-openapi-meta/canonical \
+		-products ./aliyun-openapi-meta/metadatas/products.json \
+		-out debian/build \
+		-format v2 \
+		-block-size 1048576 \
+		-level 19
+	go build -trimpath \
+		-tags "aliyun_cli_external_meta" \
+		-ldflags "$(LDFLAGS)" \
+		-o debian/build/aliyun \
+		./main
+	asciidoctor -b manpage \
+		-a project-version="$(UPSTREAM_VERSION)" \
+		-a project-year="$(BUILD_YEAR)" \
+		-a project-author="Lenik (谢继雷)" \
+		-a project-email="aliyun-cli@bodz.net" \
+		-o debian/build/aliyun.1 \
+		debian/aliyun.1.adoc
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	LANG=en_US.UTF-8 ALIYUN_CLI_META_PACK="$(CURDIR)/debian/build/canonical.pack" \
+		go test -tags "aliyun_cli_external_meta" \
+		./bundledmeta ./cli/upgrade ./meta ./export
+endif
+
+override_dh_auto_install:
+	install -Dm755 debian/build/aliyun debian/aliyun-cli/usr/bin/aliyun
+	install -Dm644 debian/aliyun.bash debian/aliyun-cli/usr/share/bash-completion/completions/aliyun
+	install -Dm644 debian/build/aliyun.1 debian/aliyun-cli/usr/share/man/man1/aliyun.1
+	install -Dm644 debian/build/canonical.pack debian/aliyun-cli-data/usr/share/aliyun-cli/canonical.pack
+
+override_dh_dwz:
+	# Go binary is stripped with -ldflags="-s -w"; skip dwz.
+
+override_dh_strip:
+	# Preserve Go pclntab while debug/symbol tables are already stripped via -s -w.
+
+override_dh_builddeb:
+	dh_builddeb -paliyun-cli -- -Zxz -z9
+	dh_builddeb -paliyun-cli-data -- -Zxz -z1

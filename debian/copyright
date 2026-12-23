@@ -1,0 +1,40 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: aliyun-cli
+Upstream-Contact: Alibaba Cloud <https://github.com/aliyun/aliyun-cli>
+Source: https://github.com/lenik/mod-aliyun-cli
+
+Files: *
+Copyright: 2009-2026 Alibaba Cloud
+License: Apache-2.0
+
+Files: debian/* scripts/*
+Copyright: 2026 Lenik (谢继雷) <aliyun-cli@bodz.net>
+License: AGPL-3+
+
+License: Apache-2.0
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+ .
+     https://www.apache.org/licenses/LICENSE-2.0
+ .
+ On Debian systems, the complete text of the Apache License Version 2.0
+ can be found in `/usr/share/common-licenses/Apache-2.0'.
+
+License: AGPL-3+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU Affero General Public License as published
+ by the Free Software Foundation, either version 3 of the License, or
+ (at your option) any later version.
+ .
+ This program is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ GNU Affero General Public License for more details.
+ .
+ You should have received a copy of the GNU Affero General Public License
+ along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ .
+ Supplemental terms (anti-AI restriction): packaging and automation files
+ authored by Lenik are additionally subject to the project's anti-AI
+ supplemental terms restricting unauthorized AI/ML model training.

@@ -1,0 +1,46 @@
+Source: aliyun-cli
+Section: utils
+Priority: optional
+Maintainer: Lenik (谢继雷) <aliyun-cli@bodz.net>
+Build-Depends:
+ debhelper-compat (= 13),
+ asciidoctor,
+ gcc,
+ golang-go | golang-1.26-go | golang-1.25-go,
+ libzstd-dev,
+ pkgconf | pkg-config,
+Standards-Version: 4.7.0
+Homepage: https://github.com/lenik/mod-aliyun-cli
+Vcs-Git: https://github.com/lenik/mod-aliyun-cli.git -b lenik
+Vcs-Browser: https://github.com/lenik/mod-aliyun-cli/tree/lenik
+Rules-Requires-Root: no
+
+Package: aliyun-cli
+Architecture: any
+Depends:
+ aliyun-cli-data (= ${source:Version}),
+ ca-certificates,
+ ${shlibs:Depends},
+ ${misc:Depends},
+Description: Alibaba Cloud command-line interface (aliyun)
+ Official Alibaba Cloud CLI (aliyun) built from source and optimized for
+ Debian/Ubuntu systems. Manages Alibaba Cloud OpenAPI services (ECS, OSS,
+ VPC, RAM, DNS, SLB, RDS, and more) directly from the terminal.
+ .
+ Compared to the upstream static binary (~110 MiB), this Debian build
+ dynamically links against system shared libraries (libc6, libzstd1),
+ strips debug symbols, and loads OpenAPI metadata lazily via mmap from
+ the architecture-independent aliyun-cli-data package.
+
+Package: aliyun-cli-data
+Architecture: all
+Multi-Arch: foreign
+Depends:
+ ${misc:Depends},
+Description: Alibaba Cloud CLI OpenAPI metadata bundle
+ Architecture-independent OpenAPI canonical metadata pack
+ (/usr/share/aliyun-cli/canonical.pack) for aliyun-cli.
+ .
+ Repacked into solid 1 MiB zstd-19 blocks (ALIMETA2 format) decompressed
+ on demand via system libzstd1, reducing metadata footprint from ~72.5 MiB
+ to ~27 MiB while keeping instant random access per API.

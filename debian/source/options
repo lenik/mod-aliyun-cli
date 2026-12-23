@@ -1,0 +1,3 @@
+extend-diff-ignore = "(^|/)scripts(/|$)"
+tar-ignore = scripts
+tar-ignore = .pc

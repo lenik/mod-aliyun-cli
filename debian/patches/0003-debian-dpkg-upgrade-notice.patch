@@ -1,0 +1,55 @@
+Description: Respect Debian APT/dpkg management in "aliyun upgrade"
+ Detect when /usr/bin/aliyun is managed by dpkg (aliyun-cli package) and
+ instruct the user to run "sudo apt update && sudo apt upgrade aliyun-cli"
+ rather than downloading and overwriting /usr/bin/aliyun directly.
+Author: Lenik (谢继雷) <aliyun-cli@bodz.net>
+Forwarded: not-needed
+--- a/cli/upgrade/upgrade.go
++++ b/cli/upgrade/upgrade.go
+@@ -44,6 +44,7 @@
+ 	installerDirect    installerType = iota // binary downloaded directly
+ 	installerHomebrew                       // macOS / Linux Homebrew
+ 	installerLinuxbrew                      // Linuxbrew
++	installerDebian                         // Debian / Ubuntu APT package
+ )
+ 
+ var (
+@@ -146,6 +147,11 @@
+ 	switch installer {
+ 	case installerHomebrew, installerLinuxbrew:
+ 		return upgradeViaBrew(ctx)
++	case installerDebian:
++		cli.Printf(w, "Detected Debian package installation (aliyun-cli).\n")
++		cli.Printf(w, "Please upgrade via APT instead of self-replacing /usr/bin/aliyun:\n")
++		cli.Printf(w, "  sudo apt update && sudo apt upgrade aliyun-cli\n")
++		return nil
+ 	default:
+ 		return upgradeViaDirect(ctx, currentVersion)
+ 	}
+@@ -677,12 +683,26 @@
+ 	return installerDirect
+ }
+ 
++func isDebianManagedBinary(execPath string) bool {
++	if runtime.GOOS != "linux" || execPath != "/usr/bin/aliyun" {
++		return false
++	}
++	if _, err := os.Stat("/var/lib/dpkg/info/aliyun-cli.list"); err == nil {
++		return true
++	}
++	matches, err := filepath.Glob("/var/lib/dpkg/info/aliyun-cli:*.list")
++	return err == nil && len(matches) > 0
++}
++
+ func detectInstaller() installerType {
+ 	execPath, err := osExecutable()
+ 	if err != nil {
+ 		return installerDirect
+ 	}
+ 	execPath, _ = evalSymlinks(execPath)
++	if isDebianManagedBinary(execPath) {
++		return installerDebian
++	}
+ 	return installerTypeFromExecPathLower(strings.ToLower(execPath))
+ }
+ 

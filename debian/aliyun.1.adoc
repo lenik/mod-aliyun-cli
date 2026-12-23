@@ -1,0 +1,84 @@
+= aliyun(1)
+Lenik (谢继雷) <aliyun-cli@bodz.net>
+v{project-version}, {project-year}
+:doctype: manpage
+:manmanual: User Commands
+:mansource: aliyun-cli
+:man-linkstyle: blue R <>
+:nofooter:
+
+== Name
+
+aliyun - Alibaba Cloud command-line interface
+
+== Synopsis
+
+*aliyun* [_SERVICE_] [_ACTION_] [_OPTIONS_]...
+
+*aliyun* *configure* [_SUBCOMMAND_] [_OPTIONS_]...
+
+*aliyun* *version*
+
+== Description
+
+*aliyun* is the official command-line interface for managing Alibaba Cloud
+resources through OpenAPI (ECS, OSS, VPC, RAM, DNS, SLB, RDS, and other
+Alibaba Cloud products).
+
+This Debian package builds `aliyun` from source
+(https://github.com/lenik/mod-aliyun-cli, forked from
+https://github.com/aliyun/aliyun-cli) with Debian quilt patches that
+dynamically link against system shared libraries (`libc6`, `libzstd1`) and
+externalize the zstd-19 block-compressed OpenAPI metadata pack into the
+architecture-independent `aliyun-cli-data` package.
+
+== Common Commands
+
+*configure*::
+  Configure authentication profiles (`OAuth`, `AK`, `StsToken`, `RamRoleArn`,
+  `EcsRamRole`, `CloudSSO`, etc.) and default region.
+
+*version*::
+  Print the installed Alibaba Cloud CLI version.
+
+*help* [_SERVICE_] [_ACTION_]::
+  Show help for a service or API action.
+
+*auto-completion*::
+  Manage shell completion settings (system-wide bash completion is already
+  installed under `/usr/share/bash-completion/completions/aliyun`).
+
+== Environment
+
+*ALIYUN_CLI_META_PACK*::
+  Override the path to the external `canonical.pack` metadata file
+  (defaults to `/usr/share/aliyun-cli/canonical.pack`).
+
+*ALIBABA_CLOUD_CLI_TELEMETRY_DISABLE*::
+  Set to `1` to disable telemetry collection.
+
+== Files
+
+_/usr/bin/aliyun_::
+  Alibaba Cloud CLI executable (dynamically linked against system `libc6`
+  and `libzstd1`).
+
+_/usr/share/aliyun-cli/canonical.pack_::
+  External block-compressed OpenAPI metadata bundle (`aliyun-cli-data`).
+
+_~/.aliyun/config.json_::
+  User configuration and credentials profiles.
+
+_/usr/share/bash-completion/completions/aliyun_::
+  System-wide bash completion script.
+
+== Author
+
+Packaging by {project-author} <{project-email}>.
+Upstream software by Alibaba Cloud (https://github.com/aliyun/aliyun-cli).
+
+== Copyright
+
+Upstream `aliyun-cli` is licensed under Apache-2.0.
+Debian packaging Copyright (C) {project-year} {project-author};
+licensed under AGPL-3.0-or-later (with supplemental anti-AI terms).
